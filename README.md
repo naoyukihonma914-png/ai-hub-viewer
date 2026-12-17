@@ -1,0 +1,9 @@
+# AIハブ 閲覧画面
+
+非公開リポジトリ `ai-hub` の進み具合を見るための画面です。**このリポジトリには画面のコードだけを置き、ハブのデータは置きません。**
+
+- 開くと、GitHub の読み取り専用トークン（Fine-grained、`ai-hub` だけ、Contents: Read-only）を1回だけ聞かれます
+- トークンはその端末のブラウザ（localStorage）にだけ保存し、`api.github.com` 以外には送りません（CSP でも制限）
+- データは `ai-hub` の `hub.json`（GitHub Actions が自動で作る）を読みます
+
+コードの正本は `ai-hub` の `viewer/` です。直すときはそちらを直し、ここに写します。
