@@ -19,7 +19,7 @@ const store = {
 
 const COLOR = {"灰":"#7c838d","紫":"#8b5cf6","橙":"#f08a24","茶":"#9a6b45","緑":"#22a06b","青":"#3b82f6","赤":"#e5484d","黄":"#d4a017","黒":"#444"};
 const PJ_COLORS = ["#5865f2","#d64f6b","#1f9d6b","#e8833a","#8b5cf6","#0ea5b7"];
-const STATE_TXT = {done:"✓ 完了", now:"● 進行中", wait:"🙋 判断待ち", todo:"○ これから"};
+const STATE_TXT = {done:"✓ 完了", part:"◐ 途中", now:"● 進行中", wait:"🙋 判断待ち", todo:"○ これから"};
 const PJ_STATE = {done:["done","🎉 完了"], waiting_platina:["wait","🙋 プラチナの判断待ち"], in_progress:["prog","🔄 進行中"], blocked:["wait","⛔ 詰まり"]};
 
 let HUB = null, M = {}, loadedAt = null, loadError = "";
@@ -81,6 +81,25 @@ function hydrateImages(){
 }
 const ghLink = (path, dir) => LOCAL ? "../" + path : `https://github.com/${store.repo}/${dir ? "tree" : "blob"}/${BRANCH}/${path.split("/").map(encodeURIComponent).join("/")}`;
 
+/* ---------- 見本（HTML）を開く ---------- */
+/* 見本のコードがトークンや画面に触れないよう、sandbox で隔離した mock.html の中で動かす。allow-same-origin は付けない */
+async function openMock(path){
+  document.querySelector(".mockview")?.remove();
+  const box = document.createElement("div"); box.className = "mockview";
+  box.innerHTML = `<div class="mockbar"><b>${esc(path.split("/").pop())}</b><span role="status">読み込み中…</span><button class="btn ghost sm" type="button">閉じる</button></div>`;
+  const say = t => { box.querySelector("[role=status]").textContent = t; };
+  box.querySelector("button").addEventListener("click", () => box.remove());
+  document.body.append(box); box.querySelector("button").focus();
+  try {
+    const r = LOCAL ? await fetch("../" + path, {cache:"no-store"}) : await gh(path, "application/vnd.github.raw+json");
+    if (!r.ok) throw new Error(`見本を読めませんでした（${r.status}）`);
+    const html = await r.text(), f = document.createElement("iframe");
+    f.setAttribute("sandbox", "allow-scripts"); f.title = "見本"; f.src = "mock.html";
+    f.addEventListener("load", () => { f.contentWindow.postMessage({html}, "*"); say(""); f.focus(); }, {once:true});
+    box.append(f);
+  } catch (e) { say(e.message); }
+}
+
 /* ---------- 小道具 ---------- */
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const initial = id => ({platina:"プ",muse:"M","claude-chat":"C","claude-code":"CC",codex:"Cx"}[id] || (M[id]?.name || id || "?").slice(0,1).toUpperCase());
@@ -92,26 +111,41 @@ const md = iso => { if (!iso) return "日時不明"; const [y,m,d] = iso.slice(0
 const stageNames = p => Object.fromEntries(p.roles.map(r => [r["工程ID"], r["工程名"] || r["工程ID"]]));
 const splitOwners = s => (s || "").split(/\s*(?:または|\/|、)\s*/).filter(Boolean);
 function inline(s){ return esc(s).replace(/`([^`]+)`/g,"<code>$1</code>").replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>"); }
+/* 文章の中のURLを押せるようにする（ボタンの中では使わない） */
+const linked = s => inline(s).replace(/https?:\/\/(?:&amp;|[^\s<>&"'（）「」、。])+/g, u => `<a class="url" href="${u}" target="_blank" rel="noopener">${u}</a>`);
 function mdLite(s){
   const lines = (s || "").split("\n").filter(l => l.trim());
   if (!lines.length) return `<p style="color:var(--faint)">なし</p>`;
-  if (lines.every(l => /^\s*[-*]\s/.test(l))) return "<ul>" + lines.map(l => `<li>${inline(l.trim().slice(2))}</li>`).join("") + "</ul>";
-  return lines.map(l => `<p>${inline(l)}</p>`).join("");
+  if (lines.every(l => /^\s*[-*]\s/.test(l))) return "<ul>" + lines.map(l => `<li>${linked(l.trim().slice(2))}</li>`).join("") + "</ul>";
+  return lines.map(l => `<p>${linked(l)}</p>`).join("");
 }
 const plain = s => (s || "").replace(/\*\*|`/g, "");
 const pjIndex = id => HUB.projects.findIndex(p => p.id === id);
 
+/* 投稿があるだけでは完了にしない。status.md の「今の工程」が先へ進んだら完了、まだなら途中 */
 function stageStates(p){
   const posted = new Set(p.posts.filter(x => !x.superseded).map(x => x.stage));
   const cur = p.status.current_stage, st = p.status.state;
-  return Object.fromEntries(p.roles.map(r => {
+  const at = p.roles.findIndex(r => r["工程ID"] === cur);
+  return Object.fromEntries(p.roles.map((r, i) => {
     const id = r["工程ID"];
-    let s = posted.has(id) || st === "done" ? "done" : "todo";
+    let s = st === "done" || posted.has(id) && i < at ? "done" : posted.has(id) ? "part" : "todo";
     if (id === cur && st !== "done") s = (st === "waiting_platina" || st === "blocked") ? "wait" : "now";
     return [id, s];
   }));
 }
 
+const isImg = a => /\.(png|jpe?g|gif|webp)$/i.test(a.path), isMock = a => /\.html?$/i.test(a.path);
+const mockBtn = (a, cls="out dir") => `<button class="${cls}" data-mock="${esc(a.path)}">▶ 見本を開く<small>${esc(a.path.split("/").pop())}${a.replaced ? "（古い版）" : ""}</small></button>`;
+/* 投稿が出した成果物のうち、今も新しいもの。全部が作り直されていたら、作り直した投稿の方を見る */
+function liveOutputs(p, x, test, seen = new Set()){
+  seen.add(x.id);
+  const own = [...new Set(x.outputs.flatMap(o => p.artifacts.filter(a => test(a) && (a.path === o || a.path.startsWith(o.replace(/\/$/,"") + "/")))))];   // 投稿に書いた順
+  const live = own.filter(a => !a.replaced);
+  if (live.length || !own.length) return {list: live, newer: false};
+  const next = p.posts.filter(y => !seen.has(y.id) && y.replaces_outputs.some(o => own.some(a => a.path === o || a.path.startsWith(o.replace(/\/$/,"") + "/")))).at(-1);
+  return next ? {list: liveOutputs(p, next, test, seen).list, newer: true} : {list: [], newer: false};
+}
 function outsFor(p, paths){
   const items = [];
   for (const raw of paths){
@@ -121,14 +155,16 @@ function outsFor(p, paths){
     if (!hits.length){ items.push(`<a class="out dir" href="${esc(ghLink(path))}" target="_blank" rel="noopener">📄 ${esc(path.split("/").slice(-2).join("/"))}</a>`); continue; }
     const imgs = hits.filter(a => /\.(png|jpe?g|gif|webp)$/i.test(a.path));
     const docs = hits.filter(a => a.path.endsWith(".md"));
+    const mocks = hits.filter(isMock);
     const isDir = hits.length > 1 || hits[0].path !== path;
     if (isDir && hits.length > 3 && !imgs.length){
       items.push(`<a class="out dir" href="${esc(ghLink(path, true))}" target="_blank" rel="noopener">📁 ${esc(path.split("/").slice(-2).join("/"))}（${hits.length}ファイル）</a>`); continue;
     }
+    mocks.slice(0,3).forEach(a => items.push(mockBtn(a)));
     docs.slice(0,2).forEach(a => items.push(`<a class="out doc" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener"><b>📝 ${esc(a.title)}${a.replaced?"（古い版）":""}</b><span>${esc(plain(a.excerpt))}</span></a>`));
     imgs.slice(0,4).forEach(a => items.push(`<a class="out" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener"><img data-path="${esc(a.path)}" alt=""><div class="on">${esc(a.path.split("/").pop())}</div></a>`));
     if (imgs.length > 4) items.push(`<a class="out dir" href="${esc(ghLink(path, true))}" target="_blank" rel="noopener">ほか画像 ${imgs.length-4} 枚</a>`);
-    hits.filter(a => !imgs.includes(a) && !docs.includes(a)).slice(0,1).forEach(a => items.push(`<a class="out dir" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">💾 ${esc(a.path.split("/").slice(-2).join("/"))}${hits.length>3?" ほか":""}</a>`));
+    hits.filter(a => !imgs.includes(a) && !docs.includes(a) && !mocks.includes(a)).slice(0,1).forEach(a => items.push(`<a class="out dir" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">💾 ${esc(a.path.split("/").slice(-2).join("/"))}${hits.length>3?" ほか":""}</a>`));
   }
   return `<div class="outs">${items.join("")}</div>`;
 }
@@ -142,6 +178,8 @@ function chips(p, x){
   if (x.state === "blocked") c.push(`<span class="chip q">⛔ 詰まり</span>`);
   if (x.outputs.length) c.push(`<span class="chip">📎 成果物 ${x.outputs.length}</span>`);
   if (x.proxy) c.push(`<span class="chip proxy">✍ ${esc(mname(x.proxy))}が代筆</span>`);
+  if (proxied(x).length) c.push(`<span class="chip proxy">✍ 答えを代筆</span>`);
+  if (x.outside?.length && !x.superseded) c.push(`<span class="chip aim">⚠ ハブに無い成果物 ${x.outside.length}</span>`);
   if (x.copy === 0) c.push(`<span class="chip copy0">コピペ0</span>`);
   if (x.copy > 0) c.push(`<span class="chip copyN">コピペ${x.copy}</span>`);
   if (x.copy == null) c.push(`<span class="chip">コピペ未記入</span>`);
@@ -150,6 +188,12 @@ function chips(p, x){
   return `<div class="chips">${c.join("")}</div>`;
 }
 
+/* AIが自分の投稿の中で、プラチナの答えを代わりに書いた分（投稿まるごとの代筆は x.proxy） */
+const proxied = x => x.from === "platina" ? [] : (x.answers || []).filter(a => a.proxy);
+function answerText(p, a){
+  const q = p.posts.find(y => y.id === a.post)?.questions.find(q => q.key === a.q);
+  return {title: q?.title || a.q, text: a.choice === "TEXT" ? "" : q?.options.find(o => o.key === a.choice)?.text || a.choice};
+}
 function postCard(p, x){
   return `<div class="post">
     <div class="ph">${av(x.from,"s")}<b>${esc(mname(x.from))}</b>${x.proxy ? `<span style="color:var(--sub);font-size:12px">（代筆 ${esc(mname(x.proxy))}）</span>` : ""}
@@ -157,6 +201,8 @@ function postCard(p, x){
       <span class="time">${md(x.time)} ${hm(x.time)} ・ <a href="${esc(ghLink(x.file))}" target="_blank" rel="noopener" style="color:inherit">${esc(x.id)}</a>${x.superseded ? " ・ 訂正済み" : ""}</span></div>
     ${drifts(p).filter(d => d.id === x.id).map(d => driftBox(p, d)).join("")}
     ${x.proxy ? `<div class="proxybox">✍ この投稿は ${esc(mname(x.from))}の発言をもとに ${esc(mname(x.proxy))} が書きました。本人が書いた判断ではありません。</div>` : ""}
+    ${proxied(x).map(a => { const t = answerText(p, a); return `<div class="proxybox">✍ プラチナの答えを ${esc(mname(a.proxy))} が代筆: ${esc(t.title)} → <b>${esc(t.text || "文章で回答")}</b>${a.note ? `<br>「${esc(a.note)}」` : ""}</div>`; }).join("")}
+    ${x.outside?.length && !x.superseded ? `<div class="driftbox"><b>⚠ ハブに無い成果物</b><ul>${x.outside.map(o => `<li>${linked(o)}</li>`).join("")}</ul><small>中身を artifacts/ に置き、この投稿を訂正する新しい投稿を足すと消えます。</small></div>` : ""}
     <div class="pb">
       <h4>申し送り</h4>${mdLite(x.summary)}
       ${(x.questions || []).map(q => `<h4>決めてほしいこと</h4><p><b>${esc(q.title)}</b></p><ul>${q.options.map(o => `<li>${inline(o.text)}${o.recommended ? "（おすすめ）" : ""}</li>`).join("")}</ul>`).join("")}
@@ -199,13 +245,13 @@ function openQuestions(){
     (x.questions || []).forEach(q => {
       const id = `${x.id}#${q.key}`;
       let answer = null;
-      p.posts.forEach(y => (y.answers || []).forEach(a => { if (a.post === x.id && a.q === q.key) answer = {choice: a.choice, time: y.time, via: y.via, by: y.id}; }));
-      if (DRAFT[id]?.sent) answer = {choice: DRAFT[id].choice, time: DRAFT[id].sent, justNow: true, pending: !LOCAL};
+      p.posts.forEach(y => (y.answers || []).forEach(a => { if (a.post === x.id && a.q === q.key) answer = {choice: a.choice, note: a.note, proxy: a.proxy, time: y.time, via: y.via, by: y.id}; }));
+      if (DRAFT[id]?.sent) answer = {choice: DRAFT[id].choice, note: DRAFT[id].note, time: DRAFT[id].sent, justNow: true, pending: !LOCAL};
       if (p.status.state === "done" && !answer) return;
       out.push({id, p, x, q, answer});
     });
   }));
-  return out.sort((a,b) => a.x.time.localeCompare(b.x.time));
+  return out.sort((a,b) => b.x.time.localeCompare(a.x.time));   // 新しい質問が上。同じ投稿の中は Q1 から
 }
 const later = {
   get list(){ try { return JSON.parse(localStorage.getItem("hub.later") || "[]"); } catch { return []; } },
@@ -216,27 +262,30 @@ const mins = (a,b) => (new Date(b) - new Date(a)) / 60000;
 
 function askCard({id, p, x, q}){
   const d = DRAFT[id] || {}, sn = stageNames(p), isLater = later.list.includes(id);
-  const imgs = p.artifacts.filter(a => /\.(png|jpe?g|gif|webp)$/i.test(a.path) && x.outputs.some(o => a.path === o || a.path.startsWith(o.replace(/\/$/,"") + "/"))).slice(0,3);
+  const pics = liveOutputs(p, x, isImg), mocks = liveOutputs(p, x, isMock);
+  const imgs = pics.list.slice(0,3), papers = liveOutputs(p, x, a => a.path.endsWith(".md")), docs = papers.newer ? [] : papers.list.slice(0,2);
   const pick = q.options.find(o => o.key === d.choice);
   return `<article class="ask">
     <div class="ah"><span class="pj mini" style="background:${PJ_COLORS[pjIndex(p.id) % PJ_COLORS.length]}">${esc(p.short)}</span><span class="apj">${esc(p.title)}</span>
       <span class="wait">${dur(mins(x.time, Date.now()))}待ち</span></div>
     <h2>${esc(q.title)}</h2>
-    ${q.why ? `<p class="why">${inline(q.why)}</p>` : ""}
+    ${q.why ? `<p class="why">${linked(q.why)}</p>` : ""}
     ${imgs.length ? `<div class="thumbs">${imgs.map(a => `<button ${G({zoom:a.path})} title="大きく見る"><img data-path="${esc(a.path)}" alt="${esc(a.path.split("/").pop())}"></button>`).join("")}</div>` : ""}
+    ${mocks.list.length || docs.length ? `<div class="mats">${mocks.list.slice(0,2).map(a => mockBtn(a, "mat main")).join("")}${docs.map(a => `<a class="mat" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">📝 ${esc(a.title)}</a>`).join("")}</div>` : ""}
+    ${pics.newer && imgs.length || mocks.newer && mocks.list.length ? `<p class="why">この質問のあとに作り直された、新しい版を出しています。</p>` : ""}
     <div class="opts">${q.options.map(o => `<button class="opt ${d.choice === o.key ? "on" : ""}" aria-pressed="${d.choice === o.key}" data-pick="${esc(id)}" data-key="${o.key}">
       <i></i><span>${inline(o.text)} ${o.recommended ? `<em>おすすめ</em>` : ""}${o.to ? `<small>次は ${esc(sn[o.stage] || o.stage)} ・ ${esc(mname(o.to))}</small>` : ""}</span></button>`).join("")}</div>
-    ${pick ? `<input class="note" data-note="${esc(id)}" value="${esc(d.note || "")}" placeholder="ひとこと添える（なくてもよい）" aria-label="ひとこと添える">` : ""}
+    <textarea class="note" rows="2" maxlength="1000" data-note="${esc(id)}" placeholder="${pick ? "ひとこと添える（なくてもよい）" : "選ばずに、文章だけで答えてもよい"}" aria-label="文章で答える、またはひとこと添える">${esc(d.note || "")}</textarea>
     <div class="af"><button class="lnk" ${G({home:null, p:p.id, view:"chat", open:"post:"+x.id})}>${av(x.from,"xs")} ${esc(mname(x.from))}の申し送り</button>
       <button class="lnk r" data-later="${esc(id)}">${isLater ? "戻す" : "あとで"}</button>
-      <button class="btn send" ${pick && !d.busy ? "" : "disabled"} data-send="${esc(id)}">${d.busy ? "送信中" : "送る"}</button></div></article>`;
+      <button class="btn send" ${(pick || d.note?.trim()) && !d.busy ? "" : "disabled"} data-send="${esc(id)}">${d.busy ? "送信中" : "送る"}</button></div></article>`;
 }
 function doneRow({id, p, x, q, answer}){
   const o = q.options.find(o => o.key === answer.choice);
   const left = openQuestions().filter(k => k.p.id === p.id && (!k.answer || DRAFT[k.id]?.redo)).length;
-  const call = answer.justNow && left ? `<div class="call">このプロジェクトは、あと${left}件答えると次へ進みます。</div>` : (answer.justNow && o?.to) || (answer.by && answer.by === p.status.last_handoff && p.status.state === "in_progress") ? `<div class="call">次は<b>${esc(mname(answer.justNow ? o.to : p.status.next))}</b>の番です。<button class="btn ghost sm" data-copy="ハブの ${esc(p.id)} を見て、続きをお願い。">声かけの文をコピー</button></div>` : "";
-  return `<div class="donerow"><span class="tick">✓</span><div><b>${esc(q.title)}</b><span>${esc(o?.text || answer.choice)}</span>
-    <small>${esc(p.title)} ・ ${md(answer.time)} ${hm(answer.time)}${answer.via || answer.justNow ? " ・ 本人が画面で回答" : ""}${answer.pending ? " ・ ハブに反映中" : ""}</small>${call}</div>
+  const call = answer.justNow && left ? `<div class="call">このプロジェクトは、あと${left}件答えると次へ進みます。</div>` : (answer.justNow && (o?.to || answer.choice === "TEXT")) || (answer.by && answer.by === p.status.last_handoff && p.status.state === "in_progress") ? `<div class="call">次は<b>${esc(mname(answer.justNow ? o?.to || x.from : p.status.next))}</b>の番です。<button class="btn ghost sm" data-copy="ハブの ${esc(p.id)} を見て、続きをお願い。">声かけの文をコピー</button></div>` : "";
+  return `<div class="donerow"><span class="tick">✓</span><div><b>${esc(q.title)}</b><span>${esc(o?.text || (answer.choice === "TEXT" ? "文章で回答" : answer.choice))}</span>${answer.note ? `<span class="said">「${esc(answer.note)}」</span>` : ""}
+    <small>${esc(p.title)} ・ ${md(answer.time)} ${hm(answer.time)}${answer.proxy ? ` ・ <em class="px">✍ ${esc(mname(answer.proxy))}が代筆</em>` : answer.via || answer.justNow ? " ・ 本人が画面で回答" : ""}${answer.pending ? " ・ ハブに反映中" : ""}</small>${call}</div>
     ${p.status.state === "done" ? "" : `<button class="lnk" data-redo="${esc(id)}">答え直す</button>`}</div>`;
 }
 function renderInbox(){
@@ -293,9 +342,9 @@ async function watchIssue(id){
   watching.delete(n);
 }
 function sendAnswer(id){
-  const d = DRAFT[id], k = openQuestions().find(k => k.id === id); if (!d?.choice || !k) return;
-  const o = k.q.options.find(o => o.key === d.choice), note = (d.note || "").trim();
-  submit(id, k.q.title, `${k.q.title}\n→ ${o.text}${note ? `\n${note}` : ""}`, {type:"answer", project:k.p.id, post:k.x.id, q:k.q.key, choice:d.choice, note}, {choice:d.choice, note});
+  const d = DRAFT[id], k = openQuestions().find(k => k.id === id), note = (d?.note || "").trim(); if (!k || !(d?.choice || note)) return;
+  const choice = d.choice || "TEXT", o = k.q.options.find(o => o.key === choice);   // TEXT = 選ばずに文章だけ
+  submit(id, k.q.title, `${k.q.title}\n→ ${o?.text || "文章で回答"}${note ? `\n${note}` : ""}`, {type:"answer", project:k.p.id, post:k.x.id, q:k.q.key, choice, note}, {choice, note});
 }
 function keepLesson(id, state){
   const [pid, n] = id.split("#L"), l = HUB.projects.find(p => p.id === pid)?.lessons?.[+n]; if (!l) return;
@@ -420,7 +469,7 @@ function render(){
 
   const flow = `<section class="flowwrap">
     <div class="flowtitle"><b>全体の流れ</b><span>今: ${esc(sn[p.status.current_stage] || p.status.current_stage || "—")} ・ 次: ${esc(p.status.next ? mname(p.status.next) : "—")}</span>
-      <span class="legend"><span><i style="background:var(--done)"></i>完了</span><span><i style="background:var(--now)"></i>進行中</span><span><i style="background:var(--wait)"></i>判断待ち</span><span><i style="background:#888"></i>これから</span></span></div>
+      <span class="legend"><span><i style="background:var(--done)"></i>完了</span><span><i style="background:var(--now)"></i>進行中</span><span><i style="background:var(--wait)"></i>判断待ち</span><span title="投稿はあるが、まだ終わっていない">◐ 途中</span><span><i style="background:#888"></i>これから</span></span></div>
     ${p.status_text ? `<div style="font-size:12px;color:var(--sub);margin:-4px 0 10px">${inline(p.status_text.split("\n")[0])}</div>` : ""}
     <div class="flow">${p.roles.map((r,i)=>{
       const id = r["工程ID"], n = p.posts.filter(x => x.stage === id).length;
@@ -458,7 +507,7 @@ function render(){
       const r = p.roles.find(r => r["工程ID"] === key);
       if (r){
         const posts = p.posts.filter(x => x.stage === key);
-        head = `<span class="pill ${ss[key]==="done"?"done":ss[key]==="wait"?"wait":ss[key]==="now"?"prog":""}">${STATE_TXT[ss[key]]}</span><b>${esc(r["工程名"] || key)}</b>`;
+        head = `<span class="pill ${ss[key]==="done"?"done":ss[key]==="wait"?"wait":ss[key]==="now"||ss[key]==="part"?"prog":""}">${STATE_TXT[ss[key]]}</span><b>${esc(r["工程名"] || key)}</b>`;
         inner = `${posts.some(x => drifts(p).some(d => d.id === x.id)) && p.request ? `<div class="dsec"><h3>最初の依頼（プラチナの言葉）</h3><div class="req">${mdLite(p.request.replace(/^#.*$/gm,""))}</div></div>` : ""}<div class="dsec"><h3>この工程</h3><dl class="kv">
           <dt>担当</dt><dd>${esc(splitOwners(r["担当"]).map(o => M[o] ? mname(o) : o).join(" または "))}</dd>
           <dt>受け取るもの</dt><dd>${esc(r["受け取るもの"])}</dd><dt>出すもの</dt><dd>${esc(r["出すもの"])}</dd>
@@ -481,7 +530,7 @@ function render(){
   if (home){
     const arc = home === "archive" && HUB.projects.find(q => q.id === S.arc);
     const ttl = home === "inbox" ? "📥 判断待ちの受信箱" : arc ? esc(arc.title) : "📚 アーカイブ";
-    const sub = home === "inbox" ? (nWait ? `${nWait}件 ・ 待ち時間が長い順` : "") : arc ? "" : "終わったプロジェクトの流れと知見";
+    const sub = home === "inbox" ? (nWait ? `${nWait}件 ・ 新しい順` : "") : arc ? "" : "終わったプロジェクトの流れと知見";
     const back = arc ? `<button class="lnk bk" ${G({arc:null})}>‹ アーカイブ</button>` : "";
     app.innerHTML = `<div class="app homeapp">${rail}<main class="main">
       <div class="hbar">${back}<b>${ttl}</b><span class="sub">${sub}</span>${tools}</div>
@@ -500,11 +549,12 @@ function render(){
 /* CSP でインラインの onclick を禁じているので、クリックはまとめてここで受ける */
 const G = patch => `data-go="${esc(JSON.stringify(patch))}"`;
 document.addEventListener("click", e => {
-  const el = e.target.closest("[data-go],[data-act],[data-stop],[data-pick],[data-send],[data-later],[data-redo],[data-keep],[data-copy]");
+  const el = e.target.closest("[data-go],[data-act],[data-stop],[data-pick],[data-send],[data-later],[data-redo],[data-keep],[data-copy],[data-mock]");
   if (!el || el.hasAttribute("data-stop")) return;
   if (el.dataset.go) return go(JSON.parse(el.dataset.go));
   const ds = el.dataset;
   if (ds.pick){ DRAFT[ds.pick] = {...DRAFT[ds.pick], choice: ds.key}; return render(); }
+  if (ds.mock) return openMock(ds.mock);
   if (ds.send) return sendAnswer(ds.send);
   if (ds.later){ later.toggle(ds.later); return render(); }
   if (ds.redo){ DRAFT[ds.redo] = {redo:true}; return render(); }
@@ -516,7 +566,9 @@ document.addEventListener("click", e => {
   if (act === "forget" && confirmForget()) forget();
   if (act === "save") saveToken();
 });
-document.addEventListener("input", e => { const id = e.target.dataset?.note; if (id && DRAFT[id]) DRAFT[id].note = e.target.value; });
+document.addEventListener("input", e => { const id = e.target.dataset?.note; if (!id) return;
+  DRAFT[id] = {...DRAFT[id], note: e.target.value};
+  const b = e.target.closest(".ask")?.querySelector("[data-send]"); if (b) b.disabled = !(DRAFT[id].choice || DRAFT[id].note.trim()); });
 document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.id === "tk") saveToken(); });
 function confirmForget(){ return window.confirm("この端末に保存したトークンを消します。次に開くときは入れ直しが必要です。"); }
 function go(patch){

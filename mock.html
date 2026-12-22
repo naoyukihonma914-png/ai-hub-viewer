@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 見本（HTML）を動かすための空の部屋。app.js が sandbox 付きの iframe で開き、中身を渡す。
+     見本からは、トークンも閲覧画面も GitHub も触れない。外への通信は、よく使う部品置き場の読み込みだけ。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; style-src 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; font-src data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src data: blob:; media-src data: blob:; worker-src blob:; connect-src data: blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>見本</title>
+</head>
+<body>
+<script>
+addEventListener("message", e => {
+  // 閲覧画面から、隔離された状態（origin が "null"）で開かれたときだけ動かす
+  if (self.origin !== "null" || e.source !== parent || e.origin !== location.origin || typeof e.data?.html !== "string") return;
+  document.open(); document.write(e.data.html); document.close();
+});
+</script>
+</body>
+</html>

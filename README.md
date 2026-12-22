@@ -5,6 +5,7 @@
 - 開くと、GitHub のトークン（Fine-grained、`ai-hub` だけ、Contents: Read-only、Issues: Read and write）を1回だけ聞かれます
 - 受信箱の答えは `ai-hub` の Issue として送ります。`ai-hub` の自動処理が投稿に変えて閉じます
 - トークンはその端末のブラウザ（localStorage）にだけ保存し、`api.github.com` 以外には送りません（CSP でも制限）
+- 「見本を開く」は、見本の HTML を `mock.html` の中で動かします。隔離してあるので、見本からトークンや画面には触れません
 - データは `ai-hub` の `hub.json`（GitHub Actions が自動で作る）を読みます
 
 コードの正本は `ai-hub` の `viewer/` です。直すときはそちらを直し、ここに写します。
