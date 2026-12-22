@@ -1,7 +1,7 @@
 /* AIハブ 閲覧画面
  * 非公開の ai-hub リポジトリにある hub.json（GitHub Actions が作る）を、
  * 本人のトークンで GitHub API から読んで表示する。ファイルは書き換えない。
- * 受信箱の答えだけは Issue で送り、GitHub Actions がハブの投稿に変える。
+ * 受信箱の答えと、成果物の「消す／戻す」だけは Issue で送り、GitHub Actions がハブの投稿に変える。
  * トークンはこのブラウザの localStorage にだけ保存し、api.github.com 以外には送らない。
  * 手元で確かめるときは ?local=1 を付けると、../hub.json と ../projects/ をそのまま読む。
  */
@@ -23,7 +23,8 @@ const STATE_TXT = {done:"✓ 完了", part:"◐ 途中", now:"● 進行中", wa
 const PJ_STATE = {done:["done","🎉 完了"], waiting_platina:["wait","🙋 プラチナの判断待ち"], in_progress:["prog","🔄 進行中"], blocked:["wait","⛔ 詰まり"]};
 
 let HUB = null, M = {}, loadedAt = null, loadError = "";
-let S = {p:null, view:"chat", open:null, sheet:false, home:null, arc:null, step:0, zoom:null, know:""};
+let S = {p:null, view:"chat", open:null, sheet:false, home:null, arc:null, step:0, zoom:null, know:"", board:null, bg:"", manage:false};
+let SEL = new Set();   // 「整理する」で選んだ成果物
 let sendError = "";
 let DRAFT = {};   // 受信箱で選びかけの答え {"投稿ID#Q1": {choice, note, sent}}
 try { Object.assign(S, JSON.parse(decodeURIComponent(location.hash.slice(1) || "{}"))); } catch {}
@@ -67,17 +68,20 @@ async function loadHub(){
   document.querySelector(".msg.sel")?.scrollIntoView({block:"center"});
 }
 
-/* 画像は認証つきで取り、ブラウザの中だけで表示する */
+/* 画像は認証つきで取り、ブラウザの中だけで表示する。画面に近づいた分だけ読む */
 const imgCache = new Map();
+const nearby = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting){ nearby.unobserve(e.target); hydrate(e.target); } }), {rootMargin:"400px"});
 function hydrateImages(){
-  document.querySelectorAll("img[data-path]").forEach(async img => {
+  nearby.disconnect();
+  document.querySelectorAll("img[data-path]").forEach(img => nearby.observe(img));
+}
+async function hydrate(img){
     const path = img.dataset.path; img.removeAttribute("data-path");
     if (LOCAL){ img.src = "../" + path; return; }
     try {
       if (!imgCache.has(path)) imgCache.set(path, gh(path, "application/vnd.github.raw+json").then(r => r.blob()).then(b => URL.createObjectURL(b)));
       img.src = await imgCache.get(path);
     } catch { img.alt = "読めませんでした"; }
-  });
 }
 const ghLink = (path, dir) => LOCAL ? "../" + path : `https://github.com/${store.repo}/${dir ? "tree" : "blob"}/${BRANCH}/${path.split("/").map(encodeURIComponent).join("/")}`;
 
@@ -135,6 +139,54 @@ function stageStates(p){
   }));
 }
 
+const mb = n => n >= 1e6 ? `${(n/1e6).toFixed(n < 1e7 ? 1 : 0)}MB` : `${Math.max(1, Math.round(n/1e3))}KB`;
+/* 画像ボードが取り込んだ画像は、ボードの中だけで見せる */
+const shownArtifacts = p => { const dirs = p.artifacts.filter(a => a.board).map(a => a.board.dir + "/"); return p.artifacts.filter(a => !dirs.some(d => a.path.startsWith(d))); };
+const weight = (p, a) => a.size + (a.board ? p.artifacts.filter(b => b.path.startsWith(a.board.dir + "/")).reduce((n,b) => n + b.size, 0) : 0);
+function boardCard(p, a){
+  const pics = a.board.items.flatMap(i => i.images.slice(0,1));
+  return `<button class="out boardcard" ${G({home:null, p:p.id, view:"files", board:a.path, bg:"", manage:false, open:null})}><span class="bc">${pics.slice(0,4).map(i => `<img data-path="${esc(i)}" alt="">`).join("")}</span>
+    <b>🖼 ${esc(a.board.title || a.title)}${a.replaced ? "（古い版）" : ""}</b><small>画像ボード ・ ${a.board.items.length}件</small></button>`;
+}
+function renderBoard(p, a){
+  const b = a.board, gs = [...new Set(b.items.map(i => i.group).filter(Boolean))], list = b.items.filter(i => !S.bg || i.group === S.bg);
+  return `<section class="board"><button class="lnk" ${G({board:null})}>‹ 成果物</button><h2>${esc(b.title || a.title)}</h2>${b.intro ? `<p>${linked(b.intro)}</p>` : ""}
+    ${gs.length > 1 ? `<div class="kinds">${["", ...gs].map(g => `<button class="chip ${S.bg===g?"stage":""}" ${G({bg:g})}>${esc(g || "すべて")} ${b.items.filter(i => !g || i.group === g).length}</button>`).join("")}</div>` : ""}
+    <div class="bgrid">${list.map(i => `<figure><div class="pics">${i.images.map(x => `<button ${G({zoom:x})} aria-label="${esc(i.name)}を大きく見る"><img data-path="${esc(x)}" alt="${esc(i.name)}"></button>`).join("") || `<div class="nopic">画像なし<small>${esc(i.missing[0] || "")}</small></div>`}</div>
+      <figcaption><b>${esc(i.name)}</b>${i.images.length > 1 ? `<span class="chip">${i.images.length}枚</span>` : ""}${i.memo ? `<p>${linked(i.memo)}</p>` : ""}${/^https?:/.test(i.source) ? `<a class="url" href="${esc(i.source)}" target="_blank" rel="noopener">出典 ${esc(i.source.split("/")[2])}</a>` : i.source ? `<small>出典 ${esc(i.source)}</small>` : ""}</figcaption></figure>`).join("")}</div></section>`;
+}
+
+/* ---------- 成果物を整理する（消す・戻す） ---------- */
+/* 答え待ちの質問のカードに出ている成果物。まとめて選ぶときは外す */
+function neededPaths(p){
+  return new Set(openQuestions().filter(q => q.p.id === p.id && !q.answer).flatMap(({x}) => [isImg, isMock, a => a.path.endsWith(".md")].flatMap(t => liveOutputs(p, x, t).list.map(a => a.path))));
+}
+const oldOnes = p => { const need = neededPaths(p); return shownArtifacts(p).filter(a => a.replaced && !need.has(a.path)); };
+function renderManage(p, label){
+  const id = `files:${p.id}`, d = DRAFT[id] || {}, need = neededPaths(p), all = shownArtifacts(p), old = oldOnes(p), sum = l => l.reduce((n,a) => n + weight(p,a), 0);
+  const going = d.sent ? new Set(d.paths || []) : new Set(), rows = all.filter(a => !going.has(a.path)), sel = rows.filter(a => SEL.has(a.path)), groups = {};
+  rows.forEach(a => { (groups[a.path.split("/")[3] || "その他"] ||= []).push(a); });
+  const gone = p.deleted || [];
+  return `<section class="files manage"><button class="lnk" ${G({manage:false})}>‹ 成果物</button>
+    <div class="usage"><div><b>${mb(sum(all))}</b><span>今ある成果物</span></div><div><b>${mb(sum(old))}</b><span>うち古い版（${old.length}件）</span></div><div><b>${HUB.history_mb ?? "—"}MB</b><span>ハブ全体（履歴も含む。目安は10GBまで）</span></div></div>
+    ${old.length && !going.size ? `<button class="btn ghost sm" data-selold="1">古い版をすべて選ぶ（${old.length}件 ・ ${mb(sum(old))}）</button>` : ""}
+    ${going.size ? `<p class="why" role="status">${going.size}件を消しています。1分ほどで反映されます。</p>` : ""}
+    ${Object.entries(groups).map(([g, l]) => `<h2>${esc(label(g))}</h2><div class="mrows">${l.map(a => `<label class="mrow"><input type="checkbox" data-sel="${esc(a.path)}" ${SEL.has(a.path) ? "checked" : ""}>
+      ${isImg(a) ? `<img data-path="${esc(a.path)}" alt="">` : `<span class="ic">${a.board ? "🖼" : isMock(a) ? "▶" : a.path.endsWith(".md") ? "📝" : "📄"}</span>`}
+      <span class="nm">${esc(a.board?.title || a.title || a.path.split("/").pop())}${a.board || a.title ? `<small>${esc(a.path.split("/").slice(4).join("/"))}</small>` : ""}</span>
+      ${need.has(a.path) ? `<span class="chip q">質問で使用中</span>` : a.replaced ? `<span class="chip">古い版</span>` : ""}<span class="sz">${mb(weight(p,a))}</span></label>`).join("")}</div>`).join("")}
+    ${gone.length ? `<h2>消したもの（${gone.length}件）</h2><div class="mrows">${gone.map(x => { const u = DRAFT[`undo:${x.path}`] || {}; return `<div class="mrow"><span class="ic">🗑</span><span class="nm">${esc(x.path.split("/").pop())}<small>${md(x.at)} ${hm(x.at)}に消した</small></span><span class="sz">${mb(x.size)}</span>
+      <button class="btn ghost sm" data-undo="${esc(x.path)}" ${u.busy || u.sent ? "disabled" : ""}>${u.busy || u.sent ? "戻しています" : "戻す"}</button></div>`; }).join("")}</div>` : ""}
+    ${sel.length ? `<div class="mbar"><span><b>${sel.length}件 ・ ${mb(sum(sel))}</b> を選択中<small>${sel.some(a => need.has(a.path)) ? "答え待ちの質問で使っているものが入っています。" : ""}消したあとも、この画面から戻せます。</small></span><button class="btn ghost sm" data-selnone="1">選び直す</button><button class="btn sm del" data-del="${esc(p.id)}" ${d.busy || d.sent ? "disabled" : ""}>${d.busy ? "送信中" : "消す"}</button></div>` : ""}</section>`;
+}
+function deleteSelected(pid){
+  const p = HUB.projects.find(p => p.id === pid), paths = shownArtifacts(p).map(a => a.path).filter(x => SEL.has(x)); if (!paths.length) return;
+  submit(`files:${pid}`, `成果物を${paths.length}件消す`, paths.map(x => "- " + x.split("/").slice(2).join("/")).join("\n"), {type:"files", action:"delete", project:pid, paths}, {paths}).then(() => { if (DRAFT[`files:${pid}`]?.sent){ SEL.clear(); render(); } });
+}
+function restoreFile(path){
+  submit(`undo:${path}`, "成果物を戻す", path.split("/").slice(2).join("/"), {type:"files", action:"restore", project:path.split("/")[1], paths:[path]}, {});
+}
+
 const isImg = a => /\.(png|jpe?g|gif|webp)$/i.test(a.path), isMock = a => /\.html?$/i.test(a.path);
 const mockBtn = (a, cls="out dir") => `<button class="${cls}" data-mock="${esc(a.path)}">▶ 見本を開く<small>${esc(a.path.split("/").pop())}${a.replaced ? "（古い版）" : ""}</small></button>`;
 /* 投稿が出した成果物のうち、今も新しいもの。全部が作り直されていたら、作り直した投稿の方を見る */
@@ -152,19 +204,21 @@ function outsFor(p, paths){
     const path = raw.replace(/\/$/, "");
     if (/^https?:\/\//.test(path)){ items.push(`<a class="out dir" href="${esc(path)}" target="_blank" rel="noopener">🔗 ${esc(path)}</a>`); continue; }
     const hits = p.artifacts.filter(a => a.path === path || a.path.startsWith(path + "/"));
+    if (!hits.length && (p.deleted || []).some(d => d.path === path || d.path.startsWith(path + "/"))){ items.push(`<span class="out dir">🗑 ${esc(path.split("/").pop())}（削除済み）</span>`); continue; }
     if (!hits.length){ items.push(`<a class="out dir" href="${esc(ghLink(path))}" target="_blank" rel="noopener">📄 ${esc(path.split("/").slice(-2).join("/"))}</a>`); continue; }
     const imgs = hits.filter(a => /\.(png|jpe?g|gif|webp)$/i.test(a.path));
-    const docs = hits.filter(a => a.path.endsWith(".md"));
+    const boards = hits.filter(a => a.board), docs = hits.filter(a => a.path.endsWith(".md") && !a.board);
     const mocks = hits.filter(isMock);
     const isDir = hits.length > 1 || hits[0].path !== path;
     if (isDir && hits.length > 3 && !imgs.length){
       items.push(`<a class="out dir" href="${esc(ghLink(path, true))}" target="_blank" rel="noopener">📁 ${esc(path.split("/").slice(-2).join("/"))}（${hits.length}ファイル）</a>`); continue;
     }
+    boards.forEach(a => items.push(boardCard(p, a)));
     mocks.slice(0,3).forEach(a => items.push(mockBtn(a)));
     docs.slice(0,2).forEach(a => items.push(`<a class="out doc" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener"><b>📝 ${esc(a.title)}${a.replaced?"（古い版）":""}</b><span>${esc(plain(a.excerpt))}</span></a>`));
     imgs.slice(0,4).forEach(a => items.push(`<a class="out" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener"><img data-path="${esc(a.path)}" alt=""><div class="on">${esc(a.path.split("/").pop())}</div></a>`));
     if (imgs.length > 4) items.push(`<a class="out dir" href="${esc(ghLink(path, true))}" target="_blank" rel="noopener">ほか画像 ${imgs.length-4} 枚</a>`);
-    hits.filter(a => !imgs.includes(a) && !docs.includes(a) && !mocks.includes(a)).slice(0,1).forEach(a => items.push(`<a class="out dir" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">💾 ${esc(a.path.split("/").slice(-2).join("/"))}${hits.length>3?" ほか":""}</a>`));
+    hits.filter(a => !imgs.includes(a) && !docs.includes(a) && !boards.includes(a) && !mocks.includes(a)).slice(0,1).forEach(a => items.push(`<a class="out dir" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">💾 ${esc(a.path.split("/").slice(-2).join("/"))}${hits.length>3?" ほか":""}</a>`));
   }
   return `<div class="outs">${items.join("")}</div>`;
 }
@@ -271,7 +325,7 @@ function askCard({id, p, x, q}){
     <h2>${esc(q.title)}</h2>
     ${q.why ? `<p class="why">${linked(q.why)}</p>` : ""}
     ${imgs.length ? `<div class="thumbs">${imgs.map(a => `<button ${G({zoom:a.path})} title="大きく見る"><img data-path="${esc(a.path)}" alt="${esc(a.path.split("/").pop())}"></button>`).join("")}</div>` : ""}
-    ${mocks.list.length || docs.length ? `<div class="mats">${mocks.list.slice(0,2).map(a => mockBtn(a, "mat main")).join("")}${docs.map(a => `<a class="mat" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">📝 ${esc(a.title)}</a>`).join("")}</div>` : ""}
+    ${mocks.list.length || docs.length ? `<div class="mats">${mocks.list.slice(0,2).map(a => mockBtn(a, "mat main")).join("")}${docs.map(a => a.board ? `<button class="mat main" ${G({home:null, p:p.id, view:"files", board:a.path, bg:"", manage:false, open:null})}>🖼 ${esc(a.board.title || a.title)}<small>${a.board.items.length}件</small></button>` : `<a class="mat" href="${esc(ghLink(a.path))}" target="_blank" rel="noopener">📝 ${esc(a.title)}</a>`).join("")}</div>` : ""}
     ${pics.newer && imgs.length || mocks.newer && mocks.list.length ? `<p class="why">この質問のあとに作り直された、新しい版を出しています。</p>` : ""}
     <div class="opts">${q.options.map(o => `<button class="opt ${d.choice === o.key ? "on" : ""}" aria-pressed="${d.choice === o.key}" data-pick="${esc(id)}" data-key="${o.key}">
       <i></i><span>${inline(o.text)} ${o.recommended ? `<em>おすすめ</em>` : ""}${o.to ? `<small>次は ${esc(sn[o.stage] || o.stage)} ・ ${esc(mname(o.to))}</small>` : ""}</span></button>`).join("")}</div>
@@ -432,7 +486,16 @@ function saveToken(){
 }
 function forget(){ store.token = ""; localStorage.removeItem("hub.sent"); DRAFT = {}; HUB = null; imgCache.clear(); render(); }
 
+/* 描き直しても、同じ場所を見ているあいだはスクロールを保つ */
+let lastPlace = "";
 function render(){
+  const place = JSON.stringify([S.p, S.view, S.home, S.arc, S.board, S.bg, S.manage]), top = document.querySelector(".scroll:not(.d)")?.scrollTop || 0, y = window.scrollY;
+  draw();
+  const el = document.querySelector(".scroll:not(.d)");
+  if (el && place === lastPlace){ el.scrollTop = top; window.scrollTo(0, y); } else if (lastPlace) window.scrollTo(0, 0);
+  lastPlace = place;
+}
+function draw(){
   document.body.classList.toggle("night", store.night);
   const app = document.getElementById("app");
   if (!LOCAL && !store.token){ app.innerHTML = renderGate(); return; }
@@ -462,7 +525,7 @@ function render(){
       <div class="purpose">${esc(p.purpose)}</div></div>
     <nav><div class="cap">チャンネル</div>
       <button class="ch ${S.view!=="files"?"active":""}" ${G({view:"chat"})}>💬 流れと申し送り<span class="n">${p.posts.length}</span></button>
-      <button class="ch ${S.view==="files"?"active":""}" ${G({view:"files"})}>📁 成果物<span class="n">${p.artifacts.length}</span></button>
+      <button class="ch ${S.view==="files"?"active":""}" ${G({view:"files"})}>📁 成果物<span class="n">${shownArtifacts(p).length}</span></button>
       <div class="cap" style="margin-top:12px">メンバー</div>
       ${HUB.members.map(m => `<div class="mem ${m.away?"away":""}">${av(m.id,"s")}<span>${esc(m.name)}<br><small>${m.away?"離席中":esc(m.skill)}</small></span></div>`).join("")}
     </nav></aside>`;
@@ -493,9 +556,10 @@ function render(){
   }).join("") : `<div class="empty">まだ申し送りはありません</div>`}</section>`;
 
   const groups = {};
-  p.artifacts.forEach(a => { const g = a.path.split("/")[3] || "その他"; (groups[g] ||= []).push(a); });
+  shownArtifacts(p).forEach(a => { const g = a.path.split("/")[3] || "その他"; (groups[g] ||= []).push(a); });
   const label = g => { const r = p.roles.find(r => r["工程ID"] === g || (g === "code" && r["工程ID"] === "build")); return r ? `${r["工程名"]}（${g}）` : g; };
-  const files = `<section class="files">${Object.keys(groups).length ? Object.entries(groups).map(([g, list]) =>
+  const board = S.board && p.artifacts.find(a => a.path === S.board && a.board);
+  const files = board ? renderBoard(p, board) : S.manage ? renderManage(p, label) : `<section class="files"><div class="fhead"><span>${mb(p.artifacts.reduce((n,a) => n + a.size, 0))}${oldOnes(p).length ? ` ・ 古い版 ${oldOnes(p).length}件` : ""}</span><button class="btn ghost sm" ${G({manage:true})}>整理する</button></div>${Object.keys(groups).length ? Object.entries(groups).map(([g, list]) =>
     `<h2>${esc(label(g))}</h2>${outsFor(p, [...new Set(list.map(a => a.path.split("/").slice(0,5).join("/")))])}`).join("")
     : `<div class="empty">まだ成果物はありません</div>`}</section>`;
 
@@ -542,18 +606,22 @@ function render(){
       <div class="mobilebar"><button class="pjbtn" ${G({sheet:true})}>${pjIcon(p,pi)}<span class="t"><b>${esc(p.title)}</b><span class="pill ${pcls}">${esc(ptxt)}</span></span><span class="caret">▼</span></button>${tools}</div>
       <div class="tabs"><button class="${S.view==="flow"?"active":""}" ${G({view:"flow"})}>流れ</button><button class="${S.view==="chat"?"active":""}" ${G({view:"chat"})}>申し送り</button><button class="${S.view==="files"?"active":""}" ${G({view:"files"})}>成果物</button></div>
       <div class="topbar">${S.view==="files" ? "📁 成果物" : "💬 流れと申し送り"}<span class="sub">${S.view==="files" ? "工程ごとの置き場" : "時刻はハブに書き込まれた実際の時刻です"}</span>${tools}</div>
-      <div class="scroll">${loadError ? `<div class="err" style="padding:10px 20px">${esc(loadError)}</div>` : ""}${S.view==="files" ? files : flow + chat}</div>
+      <div class="scroll">${loadError || sendError ? `<div class="err" role="alert" style="padding:10px 20px">${esc(loadError || sendError)}</div>` : ""}${S.view==="files" ? files : flow + chat}</div>
     </main>${detail}${bottom}</div>${sheet}${zoom}`;
   hydrateImages();
 }
 /* CSP でインラインの onclick を禁じているので、クリックはまとめてここで受ける */
 const G = patch => `data-go="${esc(JSON.stringify(patch))}"`;
 document.addEventListener("click", e => {
-  const el = e.target.closest("[data-go],[data-act],[data-stop],[data-pick],[data-send],[data-later],[data-redo],[data-keep],[data-copy],[data-mock]");
+  const el = e.target.closest("[data-go],[data-act],[data-stop],[data-pick],[data-send],[data-later],[data-redo],[data-keep],[data-copy],[data-mock],[data-selold],[data-selnone],[data-del],[data-undo]");
   if (!el || el.hasAttribute("data-stop")) return;
   if (el.dataset.go) return go(JSON.parse(el.dataset.go));
   const ds = el.dataset;
   if (ds.pick){ DRAFT[ds.pick] = {...DRAFT[ds.pick], choice: ds.key}; return render(); }
+  if (ds.selold){ oldOnes(HUB.projects.find(p => p.id === S.p)).forEach(a => SEL.add(a.path)); return render(); }
+  if (ds.selnone){ SEL.clear(); return render(); }
+  if (ds.del) return deleteSelected(ds.del);
+  if (ds.undo) return restoreFile(ds.undo);
   if (ds.mock) return openMock(ds.mock);
   if (ds.send) return sendAnswer(ds.send);
   if (ds.later){ later.toggle(ds.later); return render(); }
@@ -566,6 +634,7 @@ document.addEventListener("click", e => {
   if (act === "forget" && confirmForget()) forget();
   if (act === "save") saveToken();
 });
+document.addEventListener("change", e => { const x = e.target.dataset?.sel; if (!x) return; e.target.checked ? SEL.add(x) : SEL.delete(x); render(); });
 document.addEventListener("input", e => { const id = e.target.dataset?.note; if (!id) return;
   DRAFT[id] = {...DRAFT[id], note: e.target.value};
   const b = e.target.closest(".ask")?.querySelector("[data-send]"); if (b) b.disabled = !(DRAFT[id].choice || DRAFT[id].note.trim()); });
@@ -573,8 +642,11 @@ document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.id
 function confirmForget(){ return window.confirm("この端末に保存したトークンを消します。次に開くときは入れ直しが必要です。"); }
 function go(patch){
   sendError = "";
+  if (!("board" in patch) && ("view" in patch || "home" in patch || "p" in patch)) S.board = null;
+  if (!("manage" in patch) && ("view" in patch || "home" in patch || "p" in patch)) S.manage = false;
+  if ("manage" in patch || "p" in patch) SEL.clear();
   Object.assign(S, patch);
-  history.replaceState(null, "", "#" + encodeURIComponent(JSON.stringify({p:S.p, view:S.view, open:S.open, home:S.home, arc:S.arc, step:S.step, know:S.know})));
+  history.replaceState(null, "", "#" + encodeURIComponent(JSON.stringify({p:S.p, view:S.view, open:S.open, home:S.home, arc:S.arc, step:S.step, know:S.know, board:S.board})));
   render();
   if (patch.open && patch.open.startsWith("post:")) document.querySelector(".msg.sel")?.scrollIntoView({block:"nearest"});
 }
