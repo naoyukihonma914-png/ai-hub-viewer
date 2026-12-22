@@ -1,6 +1,7 @@
 /* AIハブ 閲覧画面
  * 非公開の ai-hub リポジトリにある hub.json（GitHub Actions が作る）を、
- * 本人の読み取り専用トークンで GitHub API から読んで表示する。見るだけで、書き込みはしない。
+ * 本人のトークンで GitHub API から読んで表示する。ファイルは書き換えない。
+ * 受信箱の答えだけは Issue で送り、GitHub Actions がハブの投稿に変える。
  * トークンはこのブラウザの localStorage にだけ保存し、api.github.com 以外には送らない。
  * 手元で確かめるときは ?local=1 を付けると、../hub.json と ../projects/ をそのまま読む。
  */
@@ -22,7 +23,9 @@ const STATE_TXT = {done:"✓ 完了", now:"● 進行中", wait:"🙋 判断待�
 const PJ_STATE = {done:["done","🎉 完了"], waiting_platina:["wait","🙋 プラチナの判断待ち"], in_progress:["prog","🔄 進行中"], blocked:["wait","⛔ 詰まり"]};
 
 let HUB = null, M = {}, loadedAt = null, loadError = "";
-let S = {p:null, view:"chat", open:null, sheet:false};
+let S = {p:null, view:"chat", open:null, sheet:false, home:null, arc:null, step:0, zoom:null, know:""};
+let sendError = "";
+let DRAFT = {};   // 受信箱で選びかけの答え {"投稿ID#Q1": {choice, note, sent}}
 try { Object.assign(S, JSON.parse(decodeURIComponent(location.hash.slice(1) || "{}"))); } catch {}
 
 /* ---------- 読み込み ---------- */
@@ -45,8 +48,17 @@ async function loadHub(){
     if (!r.ok) throw new Error(`hub.json を読めませんでした（${r.status}）`);
     HUB = await r.json();
     M = Object.fromEntries(HUB.members.map(m => [m.id, m]));
+    // 送ったままの答えを戻し、ハブに反映された分は忘れる
+    if (!LOCAL) for (const [id, d] of Object.entries({...sent.load(), ...DRAFT})){
+      if (!d.issue || d.redo) continue;
+      if (d.taken || Date.now() - new Date(d.sent) > 864e5) delete DRAFT[id]; else { DRAFT[id] = d; watchIssue(id); }
+    }
+    if (!LOCAL) sent.save();
     loadedAt = new Date();
-    if (!HUB.projects.some(p => p.id === S.p)) S.p = HUB.projects[0]?.id || null;
+    if (!HUB.projects.some(p => p.id === S.p)){
+      S.p = HUB.projects[0]?.id || null;
+      if (!S.home && openQuestions().some(q => !q.answer)) S.home = "inbox";   // 判断待ちがあれば受信箱から開く
+    }
   } catch (e) {
     loadError = e.message;
     if (e.status === 401) store.token = "";
@@ -125,6 +137,7 @@ function chips(p, x){
   const sn = stageNames(p);
   const c = [`<span class="chip stage">${esc(sn[x.stage] || x.stage)}</span>`];
   if (x.superseded) c.push(`<span class="chip old">訂正済み</span>`);
+  c.push(aimChip(p, x));
   if (x.state === "question") c.push(`<span class="chip q">❓ 決めてほしいこと</span>`);
   if (x.state === "blocked") c.push(`<span class="chip q">⛔ 詰まり</span>`);
   if (x.outputs.length) c.push(`<span class="chip">📎 成果物 ${x.outputs.length}</span>`);
@@ -142,9 +155,11 @@ function postCard(p, x){
     <div class="ph">${av(x.from,"s")}<b>${esc(mname(x.from))}</b>${x.proxy ? `<span style="color:var(--sub);font-size:12px">（代筆 ${esc(mname(x.proxy))}）</span>` : ""}
       <span style="color:var(--sub);font-size:12px">→ ${esc(mname(x.to))}</span>
       <span class="time">${md(x.time)} ${hm(x.time)} ・ <a href="${esc(ghLink(x.file))}" target="_blank" rel="noopener" style="color:inherit">${esc(x.id)}</a>${x.superseded ? " ・ 訂正済み" : ""}</span></div>
+    ${drifts(p).filter(d => d.id === x.id).map(d => driftBox(p, d)).join("")}
     ${x.proxy ? `<div class="proxybox">✍ この投稿は ${esc(mname(x.from))}の発言をもとに ${esc(mname(x.proxy))} が書きました。本人が書いた判断ではありません。</div>` : ""}
     <div class="pb">
       <h4>申し送り</h4>${mdLite(x.summary)}
+      ${(x.questions || []).map(q => `<h4>決めてほしいこと</h4><p><b>${esc(q.title)}</b></p><ul>${q.options.map(o => `<li>${inline(o.text)}${o.recommended ? "（おすすめ）" : ""}</li>`).join("")}</ul>`).join("")}
       <h4>できたこと</h4>${mdLite(x.done_list)}
       <h4>不安な点</h4>${mdLite(x.worry)}
       <h4>次のお願い</h4>${mdLite(x.next)}
@@ -152,15 +167,207 @@ function postCard(p, x){
     </div></div>`;
 }
 
+/* ---------- 趣旨ずれの印 ---------- */
+/* ずれ始めた投稿ごとに1つ。印は消さず、直ったら「解消済み」にする */
+function drifts(p){
+  const m = new Map();
+  p.posts.filter(x => x.aim === "drift" && !x.superseded).forEach(x => {
+    const id = x.aim_from || x.id, src = p.posts.find(y => y.id === id) || x;
+    if (!m.has(id)) m.set(id, {id, src, by: x, stage: src.stage, fixed: p.posts.find(y => (y.aim_resolves || []).includes(id))});
+  });
+  return [...m.values()];
+}
+function driftBox(p, d){
+  const c = d.by.aim_check || {};
+  return `<div class="driftbox ${d.fixed ? "fixed" : ""}"><b>${d.fixed ? "✓ 趣旨ずれ（解消済み）" : "⚠ 趣旨ずれ?"}</b>
+    <dl><dt>依頼の言葉</dt><dd class="said">${esc(c["依頼の言葉"] || "（未記入）")}</dd><dt>今の内容</dt><dd>${esc(c["今の内容"] || "（未記入）")}</dd><dt>違い</dt><dd>${esc(c["違い"] || "（未記入）")}</dd></dl>
+    <small>${esc(mname(d.by.from))}が気づきました。作業は止まっていません。</small></div>`;
+}
+function aimChip(p, x){
+  const d = drifts(p).find(d => d.id === x.id);
+  if (d) return `<span class="chip ${d.fixed ? "" : "aim"}">${d.fixed ? "✓ 趣旨ずれ・解消済み" : "⚠ 趣旨ずれ?"}</span>`;
+  if (x.aim === "changed") return `<span class="chip">↪ 依頼を変更</span>`;
+  if (p.request && !x.aim && x.from !== "platina") return `<span class="chip">趣旨 未確認</span>`;
+  return "";
+}
+
+/* ---------- 判断待ちの受信箱 ---------- */
+function openQuestions(){
+  const out = [];
+  HUB.projects.forEach(p => p.posts.forEach(x => {
+    if (x.superseded || x.to !== "platina") return;
+    (x.questions || []).forEach(q => {
+      const id = `${x.id}#${q.key}`;
+      let answer = null;
+      p.posts.forEach(y => (y.answers || []).forEach(a => { if (a.post === x.id && a.q === q.key) answer = {choice: a.choice, time: y.time, via: y.via, by: y.id}; }));
+      if (DRAFT[id]?.sent) answer = {choice: DRAFT[id].choice, time: DRAFT[id].sent, justNow: true, pending: !LOCAL};
+      if (p.status.state === "done" && !answer) return;
+      out.push({id, p, x, q, answer});
+    });
+  }));
+  return out.sort((a,b) => a.x.time.localeCompare(b.x.time));
+}
+const later = {
+  get list(){ try { return JSON.parse(localStorage.getItem("hub.later") || "[]"); } catch { return []; } },
+  toggle(id){ const l = this.list; localStorage.setItem("hub.later", JSON.stringify(l.includes(id) ? l.filter(i => i !== id) : [...l, id])); },
+};
+const dur = min => { min = Math.max(0, Math.round(min)); return min < 60 ? `${min}分` : min < 1440 ? `${Math.floor(min/60)}時間${min%60 ? min%60+"分" : ""}` : `${Math.floor(min/1440)}日`; };
+const mins = (a,b) => (new Date(b) - new Date(a)) / 60000;
+
+function askCard({id, p, x, q}){
+  const d = DRAFT[id] || {}, sn = stageNames(p), isLater = later.list.includes(id);
+  const imgs = p.artifacts.filter(a => /\.(png|jpe?g|gif|webp)$/i.test(a.path) && x.outputs.some(o => a.path === o || a.path.startsWith(o.replace(/\/$/,"") + "/"))).slice(0,3);
+  const pick = q.options.find(o => o.key === d.choice);
+  return `<article class="ask">
+    <div class="ah"><span class="pj mini" style="background:${PJ_COLORS[pjIndex(p.id) % PJ_COLORS.length]}">${esc(p.short)}</span><span class="apj">${esc(p.title)}</span>
+      <span class="wait">${dur(mins(x.time, Date.now()))}待ち</span></div>
+    <h2>${esc(q.title)}</h2>
+    ${q.why ? `<p class="why">${inline(q.why)}</p>` : ""}
+    ${imgs.length ? `<div class="thumbs">${imgs.map(a => `<button ${G({zoom:a.path})} title="大きく見る"><img data-path="${esc(a.path)}" alt="${esc(a.path.split("/").pop())}"></button>`).join("")}</div>` : ""}
+    <div class="opts">${q.options.map(o => `<button class="opt ${d.choice === o.key ? "on" : ""}" aria-pressed="${d.choice === o.key}" data-pick="${esc(id)}" data-key="${o.key}">
+      <i></i><span>${inline(o.text)} ${o.recommended ? `<em>おすすめ</em>` : ""}${o.to ? `<small>次は ${esc(sn[o.stage] || o.stage)} ・ ${esc(mname(o.to))}</small>` : ""}</span></button>`).join("")}</div>
+    ${pick ? `<input class="note" data-note="${esc(id)}" value="${esc(d.note || "")}" placeholder="ひとこと添える（なくてもよい）" aria-label="ひとこと添える">` : ""}
+    <div class="af"><button class="lnk" ${G({home:null, p:p.id, view:"chat", open:"post:"+x.id})}>${av(x.from,"xs")} ${esc(mname(x.from))}の申し送り</button>
+      <button class="lnk r" data-later="${esc(id)}">${isLater ? "戻す" : "あとで"}</button>
+      <button class="btn send" ${pick && !d.busy ? "" : "disabled"} data-send="${esc(id)}">${d.busy ? "送信中" : "送る"}</button></div></article>`;
+}
+function doneRow({id, p, x, q, answer}){
+  const o = q.options.find(o => o.key === answer.choice);
+  const left = openQuestions().filter(k => k.p.id === p.id && (!k.answer || DRAFT[k.id]?.redo)).length;
+  const call = answer.justNow && left ? `<div class="call">このプロジェクトは、あと${left}件答えると次へ進みます。</div>` : (answer.justNow && o?.to) || (answer.by && answer.by === p.status.last_handoff && p.status.state === "in_progress") ? `<div class="call">次は<b>${esc(mname(answer.justNow ? o.to : p.status.next))}</b>の番です。<button class="btn ghost sm" data-copy="ハブの ${esc(p.id)} を見て、続きをお願い。">声かけの文をコピー</button></div>` : "";
+  return `<div class="donerow"><span class="tick">✓</span><div><b>${esc(q.title)}</b><span>${esc(o?.text || answer.choice)}</span>
+    <small>${esc(p.title)} ・ ${md(answer.time)} ${hm(answer.time)}${answer.via || answer.justNow ? " ・ 本人が画面で回答" : ""}${answer.pending ? " ・ ハブに反映中" : ""}</small>${call}</div>
+    ${p.status.state === "done" ? "" : `<button class="lnk" data-redo="${esc(id)}">答え直す</button>`}</div>`;
+}
+function renderInbox(){
+  const all = openQuestions(), l = later.list;
+  const wait = all.filter(q => (!q.answer || DRAFT[q.id]?.redo)), now = wait.filter(q => !l.includes(q.id)), aside = wait.filter(q => l.includes(q.id));
+  const done = all.filter(q => q.answer && !DRAFT[q.id]?.redo).sort((a,b) => b.answer.time.localeCompare(a.answer.time)).slice(0,10);
+  return `<section class="home">${now.map(askCard).join("") || `<div class="empty">今、決めることはありません</div>`}
+    ${aside.length ? `<h3>あとで（${aside.length}）</h3>${aside.map(askCard).join("")}` : ""}
+    ${done.length ? `<h3>回答済み</h3>${done.map(doneRow).join("")}` : ""}</section>`;
+}
+/* 答えは Issue で送る。GitHub Actions（tools/apply_answers.py）がハブの投稿に変えて、Issue を閉じる */
+const nowJst = () => new Date(Date.now() + 9*3600e3).toISOString().slice(0,19) + "+09:00";
+const sent = {   // 送ったあと、ハブに反映されるまで覚えておく分（この端末だけ）
+  load(){ try { return JSON.parse(localStorage.getItem("hub.sent") || "{}"); } catch { return {}; } },
+  save(){ localStorage.setItem("hub.sent", JSON.stringify(Object.fromEntries(Object.entries(DRAFT).filter(([,d]) => d.sent && d.issue)))); },
+};
+async function ghIssues(path, body){
+  const r = await fetch(`https://api.github.com/repos/${store.repo}/issues${path}`, {method: body ? "POST" : "GET", cache: "no-store",
+    headers: {Authorization: `Bearer ${store.token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}, ...(body ? {body: JSON.stringify(body)} : {})});
+  if (!r.ok) throw new Error(r.status === 403 || r.status === 404 ? "答えを送れませんでした。トークンの Issues を Read and write にしてください。"
+    : r.status === 401 ? "トークンが使えません（期限切れか、打ち間違い）。" : `答えを送れませんでした（${r.status}）。もう一度押してください。`);
+  return r.json();
+}
+async function submit(id, title, human, data, patch){
+  const before = DRAFT[id] || {};
+  if (before.busy) return;
+  DRAFT[id] = {...before, busy: true}; sendError = ""; render();
+  try {
+    const issue = LOCAL ? {number: 0} : await ghIssues("", {title: `[ハブ回答] ${title}`, body: `${human}\n\n\`\`\`json\n${JSON.stringify(data)}\n\`\`\``});
+    DRAFT[id] = {...patch, sent: nowJst(), issue: issue.number};
+    sent.save(); if (!LOCAL) watchIssue(id);
+  } catch (e) { DRAFT[id] = {...before, busy: false}; sendError = e.message; }
+  render();
+}
+/* 取り込みが終わるまで見る。断られたら理由を出して、答える前に戻す */
+const watching = new Set();
+async function watchIssue(id){
+  const n = DRAFT[id]?.issue; if (!n || watching.has(n)) return;
+  watching.add(n);
+  for (let i = 0; i < 24; i++){
+    await new Promise(r => setTimeout(r, i < 6 ? 5000 : 10000));
+    if (DRAFT[id]?.issue !== n) break;   // 答え直した
+    try {
+      const it = await ghIssues("/" + n);
+      if (it.state !== "closed") continue;
+      if (it.state_reason === "not_planned"){
+        const c = await ghIssues(`/${n}/comments`);
+        sendError = c.at(-1)?.body || "答えが取り込まれませんでした。";
+        delete DRAFT[id]; sent.save(); render();
+      } else { DRAFT[id].taken = true; sent.save(); await loadHub(); }
+      break;
+    } catch { /* つながらないときは次の回でもう一度 */ }
+  }
+  watching.delete(n);
+}
+function sendAnswer(id){
+  const d = DRAFT[id], k = openQuestions().find(k => k.id === id); if (!d?.choice || !k) return;
+  const o = k.q.options.find(o => o.key === d.choice), note = (d.note || "").trim();
+  submit(id, k.q.title, `${k.q.title}\n→ ${o.text}${note ? `\n${note}` : ""}`, {type:"answer", project:k.p.id, post:k.x.id, q:k.q.key, choice:d.choice, note}, {choice:d.choice, note});
+}
+function keepLesson(id, state){
+  const [pid, n] = id.split("#L"), l = HUB.projects.find(p => p.id === pid)?.lessons?.[+n]; if (!l) return;
+  submit(id, `知見を${state}`, `${l.title}\n→ ${state}`, {type:"lesson", project:pid, title:l.title, state}, {state});
+}
+
+/* ---------- アーカイブと知見 ---------- */
+function flowSteps(p){
+  const order = Object.fromEntries(p.roles.map((r,i) => [r["工程ID"], i]));
+  const ds = drifts(p);
+  return p.posts.map((x,i) => {
+    const next = p.posts[i+1], marks = [];
+    if (next && order[next.stage] < order[x.stage]) marks.push(["↩ 差し戻し","q"]);
+    if (x.aim === "changed") marks.push(["↪ 依頼を変更",""]);
+    if (ds.some(d => d.id === x.id)) marks.push(["⚠ 趣旨ずれ","aim"]);
+    if (x.state === "blocked") marks.push(["⛔ 詰まり","q"]);
+    if (x.state === "question") marks.push(["❓ 判断を依頼","q"]);
+    return {x, gap: i ? mins(p.posts[i-1].time, x.time) : 0, waited: i > 0 && x.from === "platina" && p.posts[i-1].to === "platina" && p.posts[i-1].from !== "platina", marks};
+  });
+}
+function flowNumbers(p){
+  const st = flowSteps(p), c = p.posts.filter(x => x.copy != null);
+  return {total: p.posts.length ? mins(p.posts[0].time, p.posts.at(-1).time) : 0,
+    wait: st.filter(s => s.waited).reduce((a,s) => a + s.gap, 0), waits: st.filter(s => s.waited).length,
+    back: st.filter(s => s.marks.some(m => m[0].includes("差し戻し"))).length, copy: c.reduce((a,x) => a + x.copy, 0), drift: drifts(p).length};
+}
+function lessonCard(p, l, i){
+  const id = `${p.id}#L${i}`, st = DRAFT[id]?.state || l.state, sn = stageNames(p);
+  return `<article class="lesson"><div class="lh"><span class="chip stage">${esc(l.kind || "知見")}</span><span class="chip">${esc(sn[l.stage] || l.stage)}</span>${st === "残す" ? `<span class="chip copy0">✓ 残した</span>` : `<span class="chip">下書き</span>`}</div>
+    <h4>${esc(l.title)}</h4><p>${inline(l.body)}</p>${l.next ? `<p class="nx"><b>次は</b> ${inline(l.next)}</p>` : ""}
+    <div class="ev">根拠: ${l.evidence.map((e,n) => p.posts.some(x => x.id === e) ? `<button class="lnk" ${G({home:null, p:p.id, view:"chat", open:"post:"+e})}>${esc(mname(p.posts.find(x => x.id === e).from))}の${esc(sn[p.posts.find(x => x.id === e).stage] || "")}</button>` : esc(e)).join("、")}</div>
+    ${st === "残す" ? "" : `<div class="lb"><button class="btn sm" data-keep="${esc(id)}" data-v="残す">残す</button><button class="btn ghost sm" data-keep="${esc(id)}" data-v="外す">外す</button></div>`}</article>`;
+}
+const lessonsOf = p => (p.lessons || []).map((l,i) => ({p,l,i})).filter(({p,l,i}) => (DRAFT[`${p.id}#L${i}`]?.state || l.state) !== "外す");
+function renderArchive(){
+  const done = HUB.projects.filter(p => p.status.state === "done");
+  const p = done.find(p => p.id === S.arc);
+  if (p) return renderArchived(p);
+  const tab = S.know ? "know" : "list", kinds = ["うまくいった","つまずいた","次に変える"];
+  const less = done.flatMap(lessonsOf).filter(({l}) => S.know === "" || S.know === "all" || l.kind === S.know);
+  return `<section class="home wide"><div class="seg"><button class="${tab==="list"?"on":""}" ${G({know:""})}>プロジェクト ${done.length}</button><button class="${tab==="know"?"on":""}" ${G({know:"all"})}>知見 ${done.flatMap(lessonsOf).length}</button></div>
+    ${tab === "list" ? done.map(p => { const n = flowNumbers(p), ls = lessonsOf(p).length;
+      return `<button class="arow" ${G({arc:p.id, step:0})}><span class="pj mini" style="background:${PJ_COLORS[pjIndex(p.id) % PJ_COLORS.length]}">${esc(p.short)}</span>
+        <span class="ab"><b>${esc(p.title)}</b><small>${md(p.posts.at(-1)?.time)}に完了 ・ ${dur(n.total)} ・ 差し戻し ${n.back} ・ 知見 ${ls}</small>
+        <span class="mini-flow">${p.roles.map(r => `<i title="${esc(r["工程名"])}" style="background:${mcolor((p.posts.find(x => x.stage === r["工程ID"]) || {}).from)}"></i>`).join("")}</span></span><span class="caret">›</span></button>`; }).join("") || `<div class="empty">終わったプロジェクトはまだありません</div>`
+    : `<div class="kinds">${["all",...kinds].map(k => `<button class="chip ${S.know===k?"stage":""}" ${G({know:k})}>${k==="all"?"すべて":k}</button>`).join("")}</div>
+      <div class="lessons">${less.map(({p,l,i}) => lessonCard(p,l,i)).join("") || `<div class="empty">まだありません</div>`}</div>`}</section>`;
+}
+function renderArchived(p){
+  const st = flowSteps(p), n = flowNumbers(p), sn = stageNames(p), k = Math.min(Math.max(S.step|0, 0), st.length-1), cur = st[k];
+  return `<section class="home wide">
+    <div class="nums"><div><b>${dur(n.total)}</b><span>全体の時間</span></div><div><b>${dur(n.wait)}</b><span>判断待ち（${n.waits}回）</span></div><div><b>${n.back}</b><span>差し戻し</span></div><div><b>${n.drift}</b><span>趣旨ずれ</span></div><div><b>${n.copy}</b><span>コピペ</span></div></div>
+    <h3>流れをたどる</h3>
+    <div class="track">${st.map((s,i) => `<button class="tk ${i===k?"on":""} ${i<k?"past":""}" ${G({step:i})} aria-label="${i+1}手目 ${esc(sn[s.x.stage]||s.x.stage)}">
+      <span class="gap">${i ? dur(s.gap) : "開始"}</span>${av(s.x.from,"s")}<span class="tn">${esc(sn[s.x.stage] || s.x.stage)}</span>${s.marks.length ? `<span class="mk">${s.marks.map(m => m[0].split(" ")[0]).join("")}</span>` : ""}</button>`).join("")}</div>
+    ${cur ? `<div class="stepper"><button class="btn ghost sm" ${k ? G({step:k-1}) : "disabled"}>‹ 前へ</button><span>${k+1} / ${st.length}手目</span><button class="btn ghost sm" ${k < st.length-1 ? G({step:k+1}) : "disabled"}>次へ ›</button>
+      ${cur.marks.map(m => `<span class="chip ${m[1]}">${m[0]}</span>`).join("")}</div>${postCard(p, cur.x)}` : ""}
+    <h3>このプロジェクトの知見</h3><div class="lessons">${lessonsOf(p).map(({p,l,i}) => lessonCard(p,l,i)).join("") || `<div class="empty">まだありません</div>`}</div>
+    <div class="reuse"><div><b>この流れを次でも使う</b><span>${p.roles.map(r => esc(r["工程名"])).join(" → ")}</span></div><button class="btn sm" data-copy="${esc(p.id)} の roles.md を写して、新しいプロジェクトを始めて。残した知見も先に読んで。">依頼文をコピー</button></div>
+  </section>`;
+}
+
 /* ---------- 画面 ---------- */
 function renderGate(){
   return `<div class="gate-screen"><div class="gate-card">
     <h1>AIハブを開く</h1>
-    <p>非公開のハブを読むために、GitHub の<b>読み取り専用</b>トークンを1回だけ入れてください。トークンはこの端末のブラウザにだけ保存され、GitHub 以外には送りません。</p>
+    <p>非公開のハブを読むために、GitHub のトークンを1回だけ入れてください。トークンはこの端末のブラウザにだけ保存され、GitHub 以外には送りません。</p>
     <ol>
       <li>GitHub の <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">新しいトークンを作る画面</a>を開く（Fine-grained token）</li>
       <li>Repository access で <b>Only select repositories</b> → <b>${esc(store.repo.split("/")[1] || "ai-hub")}</b> だけを選ぶ</li>
-      <li>Permissions の Repository permissions で <b>Contents</b> を <b>Read-only</b> にする（ほかは触らない）</li>
+      <li>Permissions の Repository permissions で <b>Contents</b> を <b>Read-only</b> にする</li>
+      <li>同じ場所で <b>Issues</b> を <b>Read and write</b> にする（受信箱の答えを送るため。ほかは触らない）</li>
       <li>作ったトークンを下に貼る</li>
     </ol>
     <label for="tk">トークン</label><input id="tk" type="password" autocomplete="off" placeholder="github_pat_...">
@@ -174,7 +381,7 @@ function saveToken(){
   if (!t) return;
   store.token = t; store.repo = r || DEFAULT_REPO; loadHub();
 }
-function forget(){ store.token = ""; HUB = null; imgCache.clear(); render(); }
+function forget(){ store.token = ""; localStorage.removeItem("hub.sent"); DRAFT = {}; HUB = null; imgCache.clear(); render(); }
 
 function render(){
   document.body.classList.toggle("night", store.night);
@@ -196,8 +403,10 @@ function render(){
     <button class="theme" data-act="theme">${store.night ? "☀ ライト" : "🌙 ナイト"}</button>
     ${LOCAL ? "" : `<button class="theme" data-act="forget" title="この端末からトークンを消す">⎋</button>`}</span>`;
 
-  const rail = `<aside class="rail"><div class="logo">AI</div><hr>
-    ${HUB.projects.map((q,i)=>`<button title="${esc(q.title)}" ${G({p:q.id,open:null})}>${pjIcon(q,i,i===pi?"active":"")}</button>`).join("")}</aside>`;
+  const nWait = openQuestions().filter(q => !q.answer).length, home = S.home;
+  const homeBtn = (h, icon, label, n) => `<button title="${label}" aria-label="${label}${n ? ` ${n}件` : ""}" ${G({home:h, arc:null, open:null})}><span class="pj hm ${home===h?"active":""}">${icon}${n ? `<span class="badge">${n}</span>` : ""}</span></button>`;
+  const rail = `<aside class="rail">${homeBtn("inbox","📥","判断待ちの受信箱",nWait)}${homeBtn("archive","📚","アーカイブ",0)}<hr>
+    ${HUB.projects.map((q,i)=> q.status.state === "done" && !(q.id === S.p && !home) ? "" : `<button title="${esc(q.title)}" ${G({p:q.id,open:null,home:null})}>${pjIcon(q,i,i===pi&&!home?"active":"")}</button>`).join("")}</aside>`;
 
   const side = `<aside class="side">
     <div class="head"><h1>${esc(p.title)}</h1><span class="pill ${pcls}">${esc(ptxt)}</span>
@@ -218,10 +427,11 @@ function render(){
       const posters = [...new Set(p.posts.filter(x => x.stage === id).map(x => x.from))];
       const owners = posters.length ? posters : splitOwners(r["担当"]).filter(o => M[o]);
       const gate = /プラチナがOK/.test(r["終わりの条件"] || "") ? `<span class="gate">要OK</span>` : "";
-      return `${i ? '<span class="arrow">→</span>' : ""}<button class="node ${ss[id]} ${S.open==="stage:"+id?"sel":""}" ${G({open:"stage:"+id})}>
+      const dr = drifts(p).filter(d => d.stage === id), drOn = dr.some(d => !d.fixed);
+      return `${i ? '<span class="arrow">→</span>' : ""}<button class="node ${ss[id]} ${drOn?"drift":""} ${S.open==="stage:"+id?"sel":""}" ${G({open:"stage:"+id})}>
         <div class="st">${STATE_TXT[ss[id]]}</div><div class="nm">${esc(r["工程名"] || id)}</div>
         <div class="who">${owners[0] ? av(owners[0],"xs") : ""}<span class="w">${esc(owners.length ? owners.map(mname).join(" / ") : r["担当"])}</span></div>
-        <div class="meta"><span>💬 ${n}</span>${gate}</div></button>`;
+        <div class="meta"><span>💬 ${n}</span>${gate}</div>${dr.length ? `<div class="dm ${drOn?"":"fixed"}">${drOn ? "⚠ 趣旨ずれ?" : "✓ ずれ解消"}</div>` : ""}</button>`;
     }).join("")}</div></section>`;
 
   let lastDay = "";
@@ -249,7 +459,7 @@ function render(){
       if (r){
         const posts = p.posts.filter(x => x.stage === key);
         head = `<span class="pill ${ss[key]==="done"?"done":ss[key]==="wait"?"wait":ss[key]==="now"?"prog":""}">${STATE_TXT[ss[key]]}</span><b>${esc(r["工程名"] || key)}</b>`;
-        inner = `<div class="dsec"><h3>この工程</h3><dl class="kv">
+        inner = `${posts.some(x => drifts(p).some(d => d.id === x.id)) && p.request ? `<div class="dsec"><h3>最初の依頼（プラチナの言葉）</h3><div class="req">${mdLite(p.request.replace(/^#.*$/gm,""))}</div></div>` : ""}<div class="dsec"><h3>この工程</h3><dl class="kv">
           <dt>担当</dt><dd>${esc(splitOwners(r["担当"]).map(o => M[o] ? mname(o) : o).join(" または "))}</dd>
           <dt>受け取るもの</dt><dd>${esc(r["受け取るもの"])}</dd><dt>出すもの</dt><dd>${esc(r["出すもの"])}</dd>
           <dt>終わりの条件</dt><dd>${esc(r["終わりの条件"])}</dd></dl></div>
@@ -263,35 +473,56 @@ function render(){
   }
 
   const sheet = S.sheet ? `<div class="sheet" ${G({sheet:false})}><div class="panel" data-stop><div class="grip"></div><div class="cap">プロジェクトを切り替え</div>
-    ${HUB.projects.map((q,i) => `<button class="row ${i===pi?"active":""}" ${G({p:q.id,sheet:false,open:null})}>${pjIcon(q,i)}<span><b>${esc(q.title)}</b><small>${esc((PJ_STATE[q.status.state]||[,q.status.state])[1])} ・ 申し送り ${q.posts.length}件</small></span></button>`).join("")}
+    ${HUB.projects.map((q,i) => `<button class="row ${i===pi?"active":""}" ${G({p:q.id,sheet:false,open:null,home:null})}>${pjIcon(q,i)}<span><b>${esc(q.title)}</b><small>${esc((PJ_STATE[q.status.state]||[,q.status.state])[1])} ・ 申し送り ${q.posts.length}件</small></span></button>`).join("")}
   </div></div>` : "";
 
+  const zoom = S.zoom ? `<div class="zoom" ${G({zoom:null})}><img data-path="${esc(S.zoom)}" alt=""><button class="close" ${G({zoom:null})} aria-label="閉じる">×</button></div>` : "";
+  const bottom = `<nav class="bottom">${[["inbox","📥","判断待ち",nWait],[null,"💬","プロジェクト",0],["archive","📚","アーカイブ",0]].map(([h,ic,lb,n]) => `<button class="${home===h||(!home&&!h)?"on":""}" ${G({home:h,arc:null,open:null})}><span>${ic}${n?`<i>${n}</i>`:""}</span>${lb}</button>`).join("")}</nav>`;
+  if (home){
+    const arc = home === "archive" && HUB.projects.find(q => q.id === S.arc);
+    const ttl = home === "inbox" ? "📥 判断待ちの受信箱" : arc ? esc(arc.title) : "📚 アーカイブ";
+    const sub = home === "inbox" ? (nWait ? `${nWait}件 ・ 待ち時間が長い順` : "") : arc ? "" : "終わったプロジェクトの流れと知見";
+    const back = arc ? `<button class="lnk bk" ${G({arc:null})}>‹ アーカイブ</button>` : "";
+    app.innerHTML = `<div class="app homeapp">${rail}<main class="main">
+      <div class="hbar">${back}<b>${ttl}</b><span class="sub">${sub}</span>${tools}</div>
+      <div class="scroll">${loadError || sendError ? `<div class="err" role="alert" style="padding:10px 20px">${esc(loadError || sendError)}</div>` : ""}${home === "inbox" ? renderInbox() : renderArchive()}</div></main>${bottom}</div>${zoom}`;
+    hydrateImages(); return;
+  }
   app.innerHTML = `<div class="app ${detail?"open":""}">${rail}${side}
     <main class="main v-${S.view}">
       <div class="mobilebar"><button class="pjbtn" ${G({sheet:true})}>${pjIcon(p,pi)}<span class="t"><b>${esc(p.title)}</b><span class="pill ${pcls}">${esc(ptxt)}</span></span><span class="caret">▼</span></button>${tools}</div>
       <div class="tabs"><button class="${S.view==="flow"?"active":""}" ${G({view:"flow"})}>流れ</button><button class="${S.view==="chat"?"active":""}" ${G({view:"chat"})}>申し送り</button><button class="${S.view==="files"?"active":""}" ${G({view:"files"})}>成果物</button></div>
       <div class="topbar">${S.view==="files" ? "📁 成果物" : "💬 流れと申し送り"}<span class="sub">${S.view==="files" ? "工程ごとの置き場" : "時刻はハブに書き込まれた実際の時刻です"}</span>${tools}</div>
       <div class="scroll">${loadError ? `<div class="err" style="padding:10px 20px">${esc(loadError)}</div>` : ""}${S.view==="files" ? files : flow + chat}</div>
-    </main>${detail}</div>${sheet}`;
+    </main>${detail}${bottom}</div>${sheet}${zoom}`;
   hydrateImages();
 }
 /* CSP でインラインの onclick を禁じているので、クリックはまとめてここで受ける */
 const G = patch => `data-go="${esc(JSON.stringify(patch))}"`;
 document.addEventListener("click", e => {
-  const el = e.target.closest("[data-go],[data-act],[data-stop]");
+  const el = e.target.closest("[data-go],[data-act],[data-stop],[data-pick],[data-send],[data-later],[data-redo],[data-keep],[data-copy]");
   if (!el || el.hasAttribute("data-stop")) return;
   if (el.dataset.go) return go(JSON.parse(el.dataset.go));
-  const act = el.dataset.act;
+  const ds = el.dataset;
+  if (ds.pick){ DRAFT[ds.pick] = {...DRAFT[ds.pick], choice: ds.key}; return render(); }
+  if (ds.send) return sendAnswer(ds.send);
+  if (ds.later){ later.toggle(ds.later); return render(); }
+  if (ds.redo){ DRAFT[ds.redo] = {redo:true}; return render(); }
+  if (ds.keep) return keepLesson(ds.keep, ds.v);
+  if (ds.copy){ navigator.clipboard?.writeText(ds.copy).then(() => { el.textContent = "コピーしました"; }, () => { el.textContent = "コピーできませんでした"; }); return; }
+  const act = ds.act;
   if (act === "reload") loadHub();
   if (act === "theme"){ store.night = !store.night; render(); }
   if (act === "forget" && confirmForget()) forget();
   if (act === "save") saveToken();
 });
+document.addEventListener("input", e => { const id = e.target.dataset?.note; if (id && DRAFT[id]) DRAFT[id].note = e.target.value; });
 document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.id === "tk") saveToken(); });
 function confirmForget(){ return window.confirm("この端末に保存したトークンを消します。次に開くときは入れ直しが必要です。"); }
 function go(patch){
+  sendError = "";
   Object.assign(S, patch);
-  history.replaceState(null, "", "#" + encodeURIComponent(JSON.stringify({p:S.p, view:S.view, open:S.open})));
+  history.replaceState(null, "", "#" + encodeURIComponent(JSON.stringify({p:S.p, view:S.view, open:S.open, home:S.home, arc:S.arc, step:S.step, know:S.know})));
   render();
   if (patch.open && patch.open.startsWith("post:")) document.querySelector(".msg.sel")?.scrollIntoView({block:"nearest"});
 }
