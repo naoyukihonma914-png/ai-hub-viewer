@@ -358,6 +358,26 @@ body .chip.aim,body.night .chip.aim{background:var(--aimbg);color:var(--aim);fon
 .reuse{display:flex;gap:16px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:24px 0}
 .reuse div{flex:1;min-width:0}.reuse b,.reuse span{display:block}.reuse span{font-size:12px;color:var(--sub)}
 .reuse .btn{flex:none}
+textarea.note{display:block;resize:vertical;min-height:44px}
+.url{color:var(--accent);word-break:break-all}
+.mats{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.mat{border:1px solid var(--line);border-radius:8px;padding:8px 14px;font-size:13px;color:var(--text);text-decoration:none;min-height:40px;display:inline-flex;align-items:center;gap:8px;max-width:100%}
+.mat:hover{border-color:var(--accent)}
+.mat.main{border-color:var(--accent);color:var(--accent);font-weight:700}
+.mat small{font-weight:400;color:var(--sub);overflow:hidden;text-overflow:ellipsis}
+button.out{text-align:left}button.out small{margin-left:8px;color:var(--faint)}
+.donerow .said{color:var(--sub);font-size:13px}
+.donerow .px{font-style:normal;color:#a08660}
+body.night .donerow .px{color:#e0c393}
+.driftbox ul{margin:4px 0;padding-left:18px}
+.node.part .st{color:var(--now)}
+.node.part{border-style:dashed}
+.mockview{position:fixed;inset:0;z-index:40;background:var(--bg);display:flex;flex-direction:column}
+.mockbar{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.mockbar b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mockbar span{color:var(--sub);font-size:12px}
+.mockbar .btn{margin-left:auto;flex:none}
+.mockview iframe{flex:1;width:100%;border:0;background:#fff}
 .zoom{position:fixed;inset:0;z-index:30;background:#000c;display:grid;place-items:center;padding:24px;cursor:zoom-out}
 .zoom img{max-width:100%;max-height:calc(100vh - 48px);border-radius:8px}
 .zoom .close{position:absolute;top:12px;right:16px;font-size:28px;color:#fff;width:44px;height:44px}
@@ -386,6 +406,6 @@ button:focus-visible,.note:focus-visible{outline:2px solid var(--accent);outline
 </head>
 <body class="night">
 <div id="app"></div>
-<script src="app.js?v=994aeee0"></script>
+<script src="app.js?v=a56f7132"></script>
 </body>
 </html>
